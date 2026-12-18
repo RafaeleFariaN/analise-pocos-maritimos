@@ -1,323 +1,460 @@
-from typing import IO, Union
-import pandas as pd
+from pathlib import Path
+import streamlit as st
 
-LIMITE_H2S_PPM = 20.0
-LIMITE_CO2_PCT = 3.0
+from poco import (
+    COLUNAS_OBRIGATORIAS,
+    LIMITE_CO2_PCT,
+    LIMITE_H2S_PPM,
+    CampoMaritimo,
+)
 
-COLUNAS_OBRIGATORIAS = [
-    "poco",
-    "distancia_km",
-    "profundidade_m",
-    "so_pct",
-    "grau_api",
-    "h2s_ppm",
-    "co2_pct",
-]
+st.set_page_config(
+    page_title="Análise e Priorização de Poços Marítimos",
+    page_icon="🛢️",
+    layout="wide",
+)
 
-
-class AmostraProfundidade:
-    """Representa uma medição individual em uma profundidade do poço."""
-
-    def __init__(
-        self,
-        profundidade_m: float,
-        so_pct: float,
-        grau_api: float,
-        h2s_ppm: float,
-        co2_pct: float,
-    ) -> None:
-        self.profundidade_m = float(profundidade_m)
-        self.so_pct = float(so_pct)
-        self.grau_api = float(grau_api)
-        self.h2s_ppm = float(h2s_ppm)
-        self.co2_pct = float(co2_pct)
-
-    def eh_produtora(self, corte_so: float) -> bool:
-        return self.so_pct >= corte_so
-
-    def tem_alerta_h2s(self, limite: float = LIMITE_H2S_PPM) -> bool:
-        return self.h2s_ppm > limite
-
-    def tem_alerta_co2(self, limite: float = LIMITE_CO2_PCT) -> bool:
-        return self.co2_pct > limite
-
-    def para_dict(self, corte_so: float) -> dict:
-        return {
-            "Profundidade (m)": round(self.profundidade_m, 0),
-            "So (%)": round(self.so_pct, 1),
-            "°API": round(self.grau_api, 1),
-            "H₂S (ppm)": round(self.h2s_ppm, 1),
-            "CO₂ (%)": round(self.co2_pct, 1),
-            "Zona produtora": "Sim" if self.eh_produtora(corte_so) else "Não",
-            "Alerta H₂S": "Acima do limite" if self.tem_alerta_h2s() else "OK",
-            "Alerta CO₂": "Acima do limite" if self.tem_alerta_co2() else "OK",
-        }
+CAMINHO_PADRAO = Path(__file__).parent / "dados_pocos.csv"
 
 
-class PocoMaritimo:
-    """Usa composição para reunir objetos AmostraProfundidade de um poço."""
+def _carregar_modelo_bytes() -> bytes:
+    if CAMINHO_PADRAO.exists():
+        return CAMINHO_PADRAO.read_bytes()
+    cabecalho = ",".join(COLUNAS_OBRIGATORIAS) + "\n"
+    exemplo = "Poco A,2.0,3000,60.0,24.5,15,2.3\n"
+    return (cabecalho + exemplo).encode("utf-8")
 
-    def __init__(
-        self,
-        nome: str,
-        distancia_km: float,
-        amostras: list[AmostraProfundidade] | None = None,
-    ) -> None:
-        self.nome = nome
-        self.distancia_km = float(distancia_km)
-        self.amostras: list[AmostraProfundidade] = list(amostras) if amostras else []
 
-    def adicionar_amostra(self, amostra: AmostraProfundidade) -> None:
-        self.amostras.append(amostra)
+# ---------------- Barra lateral ----------------
+st.sidebar.header("Configurações da Análise")
 
-    def zonas_produtoras(self, corte_so: float) -> list[AmostraProfundidade]:
-        return [a for a in self.amostras if a.eh_produtora(corte_so)]
+arquivo_enviado = st.sidebar.file_uploader(
+    "Upload de CSV de poços (opcional)",
+    type=["csv"],
+    help="Envie um arquivo CSV no mesmo padrão de colunas para recalcular tudo automaticamente.",
+)
 
-    def qualidade_media(self, corte_so: float) -> tuple[float, float]:
-        produtoras = self.zonas_produtoras(corte_so)
-        if not produtoras:
-            return 0.0, 0.0
-        so_medio = sum(a.so_pct for a in produtoras) / len(produtoras)
-        api_medio = sum(a.grau_api for a in produtoras) / len(produtoras)
-        return so_medio, api_medio
+st.sidebar.download_button(
+    label="Baixar CSV modelo",
+    data=_carregar_modelo_bytes(),
+    file_name="dados_pocos_modelo.csv",
+    mime="text/csv",
+)
 
-    def picos_gases(
-        self,
-        limite_h2s: float = LIMITE_H2S_PPM,
-        limite_co2: float = LIMITE_CO2_PCT,
-    ) -> dict:
-        if not self.amostras:
-            return {
-                "h2s_max": 0.0,
-                "prof_h2s_max": 0.0,
-                "alerta_h2s": False,
-                "profs_alerta_h2s": [],
-                "co2_max": 0.0,
-                "prof_co2_max": 0.0,
-                "alerta_co2": False,
-                "profs_alerta_co2": [],
-                "profs_alerta_combinado": [],
-                "tem_alerta": False,
+st.sidebar.divider()
+st.sidebar.subheader("Parâmetro econômico")
+corte_so = st.sidebar.slider(
+    "Corte de saturação de óleo — So (%)",
+    min_value=30,
+    max_value=80,
+    value=55,
+    step=1,
+    help="Define quais profundidades entram na zona produtora. Não é um valor fixo: varia conforme demanda e preço do óleo.",
+)
+
+st.sidebar.divider()
+st.sidebar.subheader("Pesos da priorização")
+peso_prox = st.sidebar.slider("Proximidade da plataforma", 0, 10, 4)
+peso_qual = st.sidebar.slider("Qualidade do petróleo (So + °API)", 0, 10, 4)
+peso_seg = st.sidebar.slider("Segurança (baixo H₂S e CO₂)", 0, 10, 2)
+
+if peso_prox + peso_qual + peso_seg == 0:
+    st.sidebar.info("Todos os pesos estão em 0: usando pesos iguais automaticamente.")
+
+# ---------------- Carregamento dos dados ----------------
+st.title("Análise e Priorização de Poços Marítimos")
+st.caption(
+    "Comparação entre múltiplos poços para apoiar a decisão de qual produzir primeiro, "
+    "combinando proximidade da plataforma, qualidade do petróleo e riscos químicos. "
+    "Base padrão composta por dados sintéticos (detalhes na aba Metodologia e Dados)."
+)
+
+try:
+    if arquivo_enviado is not None:
+        campo = CampoMaritimo.carregar_csv(arquivo_enviado)
+        st.sidebar.success(f"Arquivo carregado: {arquivo_enviado.name}")
+    elif CAMINHO_PADRAO.exists():
+        campo = CampoMaritimo.carregar_csv(str(CAMINHO_PADRAO))
+    else:
+        st.error(
+            "Arquivo padrão 'dados_pocos.csv' não encontrado. "
+            "Verifique o repositório ou envie um CSV pela barra lateral."
+        )
+        st.stop()
+except ValueError as erro:
+    st.error(f"Erro ao validar o CSV: {erro}")
+    st.stop()
+except Exception as erro:
+    st.error(f"Erro inesperado ao processar os dados: {erro}")
+    st.stop()
+
+df_comp = campo.comparar(
+    corte_so=corte_so,
+    peso_prox=peso_prox,
+    peso_qual=peso_qual,
+    peso_seg=peso_seg,
+)
+
+aba_geral, aba_detalhe, aba_metodo = st.tabs(
+    ["Visão Geral e Comparação", "Detalhamento por Poço", "Metodologia e Dados"]
+)
+
+# ---------------- Aba 1: Visão Geral ----------------
+with aba_geral:
+    lider = df_comp.iloc[0]
+
+    if lider["viavel"]:
+        st.success(
+            f"**Prioridade recomendada para produção: {lider['poco']}** "
+            f"(nota **{lider['nota_final']:.2f}/10** | distância: **{lider['distancia_km']:.1f} km** | "
+            f"So médio: **{lider['so_medio']:.1f}%** | °API médio: **{lider['api_medio']:.1f}** | "
+            f"status: **{lider['status_alerta']}**)."
+        )
+    else:
+        st.warning(
+            f"Nenhum poço possui zona produtora acima do corte econômico atual (So ≥ {corte_so}%). "
+            "Reduza o corte na barra lateral para avaliar alternativas."
+        )
+
+    # Indicadores gerais do campo
+    total_pocos = len(df_comp)
+    total_produtores = int(df_comp["trechos_produtores"].sum())
+    mais_proximo = df_comp.loc[df_comp["distancia_km"].idxmin()]
+    df_viaveis = df_comp[df_comp["viavel"]]
+    qtd_alertas = int(df_comp["tem_alerta"].sum())
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Poços analisados", total_pocos)
+    c2.metric("Trechos produtores", total_produtores)
+    c3.metric(
+        "Mais próximo",
+        mais_proximo["poco"],
+        f"{mais_proximo['distancia_km']:.1f} km",
+        delta_color="off",
+    )
+    if not df_viaveis.empty:
+        melhor_qual = df_viaveis.loc[df_viaveis["api_medio"].idxmax()]
+        c4.metric(
+            "Melhor óleo (°API)",
+            melhor_qual["poco"],
+            f"{melhor_qual['api_medio']:.1f} °API",
+            delta_color="off",
+        )
+    else:
+        c4.metric("Melhor óleo (°API)", "Nenhum")
+    c5.metric("Poços com alerta de gás", f"{qtd_alertas}/{total_pocos}")
+
+    st.subheader("Ranking comparativo")
+    df_tabela = df_comp[
+        [
+            "ranking",
+            "poco",
+            "distancia_km",
+            "trechos_produtores",
+            "so_medio",
+            "api_medio",
+            "h2s_max",
+            "co2_max",
+            "status_alerta",
+            "nota_final",
+        ]
+    ].copy()
+    for col, casas in [
+        ("distancia_km", 1),
+        ("so_medio", 1),
+        ("api_medio", 1),
+        ("h2s_max", 1),
+        ("co2_max", 1),
+        ("nota_final", 2),
+    ]:
+        df_tabela[col] = df_tabela[col].round(casas)
+
+    df_tabela.columns = [
+        "Ranking",
+        "Poço",
+        "Distância (km)",
+        "Trechos prod.",
+        "So médio (%)",
+        "°API médio",
+        "Pico H₂S (ppm)",
+        "Pico CO₂ (%)",
+        "Status químico",
+        "Nota final (0–10)",
+    ]
+    st.dataframe(df_tabela, hide_index=True)
+
+    nao_viaveis = df_comp[~df_comp["viavel"]]["poco"].tolist()
+    if nao_viaveis:
+        st.caption(
+            f"Nota: {', '.join(nao_viaveis)} recebeu pontuação 0,00 porque não possui "
+            f"profundidades com So ≥ {corte_so}%."
+        )
+
+    # Gráficos comparativos (nativos do Streamlit)
+    col_esq, col_dir = st.columns(2)
+
+    with col_esq:
+        st.markdown("**Distância × Qualidade do Óleo**")
+        st.caption("Tamanho do ponto = trechos produtores. Legenda identifica cada poço e se há alerta.")
+        df_plot = pd.DataFrame(
+            {
+                "Distância (km)": df_comp["distancia_km"].round(1),
+                "So médio (%)": df_comp["so_medio"].round(1),
+                "Trechos prod.": df_comp["trechos_produtores"].clip(lower=1),
+                "Poço e status": df_comp.apply(
+                    lambda r: f"{r['poco']} ({'Alerta' if r['tem_alerta'] else 'Sem alerta'})",
+                    axis=1,
+                ),
             }
-
-        pior_h2s = max(self.amostras, key=lambda a: a.h2s_ppm)
-        pior_co2 = max(self.amostras, key=lambda a: a.co2_pct)
-
-        profs_h2s = sorted(
-            a.profundidade_m for a in self.amostras if a.tem_alerta_h2s(limite_h2s)
         )
-        profs_co2 = sorted(
-            a.profundidade_m for a in self.amostras if a.tem_alerta_co2(limite_co2)
+        st.scatter_chart(
+            df_plot,
+            x="Distância (km)",
+            y="So médio (%)",
+            size="Trechos prod.",
+            color="Poço e status",
+            x_label="Distância da plataforma (km)",
+            y_label="So médio na zona produtora (%)",
+            height=380,
         )
-        profs_combinado = sorted(set(profs_h2s) & set(profs_co2))
 
-        alerta_h2s = len(profs_h2s) > 0
-        alerta_co2 = len(profs_co2) > 0
+    with col_dir:
+        st.markdown("**Composição da Nota de Prioridade**")
+        st.caption("Quanto cada critério contribuiu para a nota final (0 a 10).")
+        df_bar = df_comp[["poco", "contrib_prox", "contrib_qual", "contrib_seg"]].copy()
+        df_bar.columns = [
+            "Poço",
+            "Proximidade",
+            "Qualidade (So + °API)",
+            "Segurança (Gases)",
+        ]
+        for col in ["Proximidade", "Qualidade (So + °API)", "Segurança (Gases)"]:
+            df_bar[col] = df_bar[col].round(2)
 
-        return {
-            "h2s_max": pior_h2s.h2s_ppm,
-            "prof_h2s_max": pior_h2s.profundidade_m,
-            "alerta_h2s": alerta_h2s,
-            "profs_alerta_h2s": profs_h2s,
-            "co2_max": pior_co2.co2_pct,
-            "prof_co2_max": pior_co2.profundidade_m,
-            "alerta_co2": alerta_co2,
-            "profs_alerta_co2": profs_co2,
-            "profs_alerta_combinado": profs_combinado,
-            "tem_alerta": alerta_h2s or alerta_co2,
-        }
+        st.bar_chart(
+            df_bar,
+            x="Poço",
+            y=["Proximidade", "Qualidade (So + °API)", "Segurança (Gases)"],
+            color=["#2563eb", "#0d9488", "#f59e0b"],
+            x_label="Poço",
+            y_label="Contribuição na nota (0 a 10)",
+            stack=True,
+            height=380,
+        )
 
-    def tabela_amostras(
-        self, corte_so: float, apenas_produtoras: bool = True
-    ) -> pd.DataFrame:
-        lista = self.zonas_produtoras(corte_so) if apenas_produtoras else self.amostras
-        lista_ordenada = sorted(lista, key=lambda a: a.profundidade_m)
-        if not lista_ordenada:
-            return pd.DataFrame(
-                columns=[
-                    "Profundidade (m)",
-                    "So (%)",
-                    "°API",
-                    "H₂S (ppm)",
-                    "CO₂ (%)",
-                    "Zona produtora",
-                    "Alerta H₂S",
-                    "Alerta CO₂",
-                ]
+    # Insight dinâmico para apoiar apresentação e Form 5
+    st.subheader("Insight da visualização")
+    if total_pocos == 1:
+        st.info(
+            "Apenas 1 poço está carregado no momento. Suba um CSV com múltiplos poços "
+            "para habilitar a comparação estratégica."
+        )
+    elif not lider["viavel"]:
+        st.info(
+            f"Com o corte econômico em **So ≥ {corte_so}%**, nenhum poço é viável. "
+            "Esse efeito mostra na prática como o corte econômico regula o aproveitamento do reservatório."
+        )
+    else:
+        segundo = df_comp.iloc[1]
+        partes = [
+            f"Com os pesos atuais (**Proximidade: {peso_prox}**, **Qualidade: {peso_qual}**, **Segurança: {peso_seg}**), "
+            f"**{lider['poco']}** lidera com **{lider['nota_final']:.2f}** pontos."
+        ]
+        if segundo["viavel"]:
+            partes.append(
+                f"Ele supera **{segundo['poco']}** (**{segundo['nota_final']:.2f}** pontos) "
+                f"por uma diferença de **{lider['nota_final'] - segundo['nota_final']:.2f}**."
             )
-        return pd.DataFrame([a.para_dict(corte_so) for a in lista_ordenada])
+        if lider["tem_alerta"]:
+            partes.append(
+                "Atenção: o líder apresenta **alerta de gás (H₂S/CO₂)** — priorizá-lo exige "
+                "dimensionar proteção e tratamento adequado desde o início."
+            )
+        elif mais_proximo["poco"] != lider["poco"]:
+            partes.append(
+                f"Embora **{mais_proximo['poco']}** esteja mais perto ({mais_proximo['distancia_km']:.1f} km), "
+                f"o trade-off entre qualidade do óleo e segurança favoreceu **{lider['poco']}**."
+            )
+        else:
+            partes.append(
+                f"**{lider['poco']}** também é o poço mais próximo ({lider['distancia_km']:.1f} km) "
+                "e não ultrapassa os limites críticos de gás."
+            )
+        st.info(" ".join(partes))
 
-    def dados_perfil(self) -> pd.DataFrame:
-        lista_ordenada = sorted(self.amostras, key=lambda a: a.profundidade_m)
-        return pd.DataFrame(
-            [
-                {
-                    "profundidade_m": a.profundidade_m,
-                    "so_pct": a.so_pct,
-                    "grau_api": a.grau_api,
-                    "h2s_ppm": a.h2s_ppm,
-                    "co2_pct": a.co2_pct,
-                }
-                for a in lista_ordenada
-            ]
+# ---------------- Aba 2: Detalhamento por Poço ----------------
+with aba_detalhe:
+    nome_escolhido = st.selectbox(
+        "Selecione o poço para inspeção individual",
+        campo.nomes_pocos(),
+    )
+    poco_sel = campo.obter_poco(nome_escolhido)
+    resumo_sel = poco_sel.resumo(corte_so)
+    picos = poco_sel.picos_gases()
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Distância da plataforma", f"{resumo_sel['distancia_km']:.1f} km")
+    m2.metric("Amostras carregadas", resumo_sel["total_amostras"])
+    m3.metric("Trechos produtores", resumo_sel["trechos_produtores"])
+    if resumo_sel["trechos_produtores"] > 0:
+        m4.metric(
+            "Qualidade média (zona prod.)",
+            f"{resumo_sel['so_medio']:.1f}% So",
+            f"{resumo_sel['api_medio']:.1f} °API",
+            delta_color="off",
         )
+    else:
+        m4.metric("Qualidade média (zona prod.)", "Sem trecho")
 
-    def resumo(self, corte_so: float) -> dict:
-        produtoras = self.zonas_produtoras(corte_so)
-        so_medio, api_medio = self.qualidade_media(corte_so)
-        picos = self.picos_gases()
-        return {
-            "poco": self.nome,
-            "distancia_km": self.distancia_km,
-            "total_amostras": len(self.amostras),
-            "trechos_produtores": len(produtoras),
-            "so_medio": so_medio,
-            "api_medio": api_medio,
-            "h2s_max": picos["h2s_max"],
-            "prof_h2s_max": picos["prof_h2s_max"],
-            "co2_max": picos["co2_max"],
-            "prof_co2_max": picos["prof_co2_max"],
-            "alerta_h2s": picos["alerta_h2s"],
-            "alerta_co2": picos["alerta_co2"],
-            "tem_alerta": picos["tem_alerta"],
-            "status_alerta": (
-                "Com alerta de gás" if picos["tem_alerta"] else "Sem alerta"
-            ),
-        }
-
-
-class CampoMaritimo:
-    """Reúne múltiplos objetos PocoMaritimo para comparação e priorização."""
-
-    def __init__(self, pocos: list[PocoMaritimo]) -> None:
-        self.pocos = pocos
-
-    @classmethod
-    def carregar_csv(cls, fonte: Union[str, IO]) -> "CampoMaritimo":
-        if hasattr(fonte, "seek"):
-            fonte.seek(0)
-
-        try:
-            df = pd.read_csv(fonte, encoding="utf-8-sig")
-        except Exception as erro:
-            raise ValueError(
-                "Não foi possível ler o CSV. Verifique se o separador é vírgula "
-                "e se os números usam ponto como decimal."
-            ) from erro
-
-        df.columns = [str(c).strip().lower() for c in df.columns]
-        faltantes = [c for c in COLUNAS_OBRIGATORIAS if c not in df.columns]
-        if faltantes:
-            raise ValueError(
-                f"Colunas obrigatórias ausentes no CSV: {', '.join(faltantes)}. "
-                f"Padrão esperado: {', '.join(COLUNAS_OBRIGATORIAS)}."
+    st.subheader("Alertas de segurança (pior cenário)")
+    ca, cb = st.columns(2)
+    with ca:
+        if picos["alerta_h2s"]:
+            profs_txt = ", ".join(f"{p:.0f} m" for p in picos["profs_alerta_h2s"])
+            st.error(
+                f"**Alerta H₂S:** pico de **{picos['h2s_max']:.1f} ppm** em "
+                f"**{picos['prof_h2s_max']:.0f} m** (limite: {LIMITE_H2S_PPM:.0f} ppm). "
+                f"Profundidades acima do limite: {profs_txt}."
+            )
+        else:
+            st.success(
+                f"**H₂S dentro do limite:** pico de **{picos['h2s_max']:.1f} ppm** "
+                f"em {picos['prof_h2s_max']:.0f} m (limite: {LIMITE_H2S_PPM:.0f} ppm)."
             )
 
-        if df.empty:
-            raise ValueError("O arquivo CSV está vazio.")
-
-        df = df.copy()
-        df["poco"] = df["poco"].astype(str).str.strip()
-        if (df["poco"] == "").any() or df["poco"].str.lower().eq("nan").any():
-            raise ValueError("A coluna 'poco' contém valores vazios.")
-
-        colunas_numericas = [c for c in COLUNAS_OBRIGATORIAS if c != "poco"]
-        for col in colunas_numericas:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-            if df[col].isna().any():
-                raise ValueError(
-                    f"A coluna '{col}' possui valores vazios ou inválidos "
-                    "(use ponto como separador decimal)."
-                )
-
-        if (df["distancia_km"] < 0).any():
-            raise ValueError("A coluna 'distancia_km' não pode ter valores negativos.")
-        if ((df["so_pct"] < 0) | (df["so_pct"] > 100)).any():
-            raise ValueError("A coluna 'so_pct' deve estar entre 0 e 100.")
-        if (df["h2s_ppm"] < 0).any() or (df["co2_pct"] < 0).any():
-            raise ValueError("As colunas de H₂S e CO₂ não podem ser negativas.")
-
-        pocos: list[PocoMaritimo] = []
-        for nome_poco, grupo in df.groupby("poco", sort=True):
-            distancia = float(grupo["distancia_km"].mean())
-            poco = PocoMaritimo(nome=str(nome_poco), distancia_km=distancia)
-            for linha in grupo.sort_values("profundidade_m").itertuples(index=False):
-                amostra = AmostraProfundidade(
-                    profundidade_m=linha.profundidade_m,
-                    so_pct=linha.so_pct,
-                    grau_api=linha.grau_api,
-                    h2s_ppm=linha.h2s_ppm,
-                    co2_pct=linha.co2_pct,
-                )
-                poco.adicionar_amostra(amostra)
-            pocos.append(poco)
-
-        return cls(pocos)
-
-    def nomes_pocos(self) -> list[str]:
-        return [p.nome for p in self.pocos]
-
-    def obter_poco(self, nome: str) -> PocoMaritimo:
-        for p in self.pocos:
-            if p.nome == nome:
-                return p
-        raise KeyError(f"Poço '{nome}' não encontrado.")
-
-    @staticmethod
-    def _normalizar_maior_melhor(serie: pd.Series, viavel: pd.Series) -> pd.Series:
-        v_min = serie.min()
-        v_max = serie.max()
-        if v_max == v_min:
-            return viavel.apply(lambda v: 10.0 if v else 0.0)
-        return 10.0 * (serie - v_min) / (v_max - v_min)
-
-    def comparar(
-        self,
-        corte_so: float,
-        peso_prox: float,
-        peso_qual: float,
-        peso_seg: float,
-    ) -> pd.DataFrame:
-        df = pd.DataFrame([p.resumo(corte_so) for p in self.pocos])
-        df["viavel"] = df["trechos_produtores"] > 0
-
-        # Proximidade: menor distância recebe nota maior (escala 0 a 10)
-        d_min = df["distancia_km"].min()
-        d_max = df["distancia_km"].max()
-        if d_max == d_min:
-            df["nota_prox"] = 10.0
+    with cb:
+        if picos["alerta_co2"]:
+            profs_txt = ", ".join(f"{p:.0f} m" for p in picos["profs_alerta_co2"])
+            st.error(
+                f"**Alerta CO₂:** pico de **{picos['co2_max']:.1f}%** em "
+                f"**{picos['prof_co2_max']:.0f} m** (limite: {LIMITE_CO2_PCT:.1f}%). "
+                f"Profundidades acima do limite: {profs_txt}."
+            )
         else:
-            df["nota_prox"] = 10.0 * (d_max - df["distancia_km"]) / (d_max - d_min)
+            st.success(
+                f"**CO₂ dentro do limite:** pico de **{picos['co2_max']:.1f}%** "
+                f"em {picos['prof_co2_max']:.0f} m (limite: {LIMITE_CO2_PCT:.1f}%)."
+            )
 
-        # Qualidade: combina saturação de óleo (50%) e grau API (50%)
-        nota_so = self._normalizar_maior_melhor(df["so_medio"], df["viavel"])
-        nota_api = self._normalizar_maior_melhor(df["api_medio"], df["viavel"])
-        df["nota_qual"] = (nota_so + nota_api) / 2.0
+    if picos["profs_alerta_combinado"]:
+        profs_comb = ", ".join(f"{p:.0f} m" for p in picos["profs_alerta_combinado"])
+        st.warning(
+            f"**Risco combinado:** H₂S e CO₂ ultrapassam os limites simultaneamente em "
+            f"**{profs_comb}**. O tratamento e a proteção devem ser dimensionados em conjunto para esse trecho."
+        )
 
-        # Segurança química: compara os picos de H2S e CO2 com os limites
-        risco_h2s = df["h2s_max"] / LIMITE_H2S_PPM
-        risco_co2 = df["co2_max"] / LIMITE_CO2_PCT
-        df["nota_seg"] = (
-            10.0 * (1.0 - (risco_h2s + risco_co2) / 2.0)
-        ).clip(lower=0.0, upper=10.0)
+    st.subheader("Tabela de medições")
+    apenas_prod = st.checkbox(
+        f"Mostrar apenas zonas produtoras (So ≥ {corte_so}%)",
+        value=True,
+    )
+    df_amostras = poco_sel.tabela_amostras(corte_so=corte_so, apenas_produtoras=apenas_prod)
+    if df_amostras.empty:
+        st.info(f"Nenhuma profundidade atingiu So ≥ {corte_so}% neste poço.")
+    else:
+        st.dataframe(df_amostras, hide_index=True)
 
-        soma_pesos = peso_prox + peso_qual + peso_seg
-        if soma_pesos == 0:
-            p_prox = p_qual = p_seg = 1.0 / 3.0
-        else:
-            p_prox = peso_prox / soma_pesos
-            p_qual = peso_qual / soma_pesos
-            p_seg = peso_seg / soma_pesos
+    st.subheader("Perfil por profundidade")
+    df_perfil = poco_sel.dados_perfil()
+    g1, g2, g3 = st.columns(3)
 
-        fator_viavel = df["viavel"].astype(float)
-        df["contrib_prox"] = df["nota_prox"] * p_prox * fator_viavel
-        df["contrib_qual"] = df["nota_qual"] * p_qual * fator_viavel
-        df["contrib_seg"] = df["nota_seg"] * p_seg * fator_viavel
-        df["nota_final"] = df["contrib_prox"] + df["contrib_qual"] + df["contrib_seg"]
+    with g1:
+        st.markdown("**Saturação de óleo (So)**")
+        df_so = df_perfil[["profundidade_m", "so_pct"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "so_pct": "So (%)"}
+        )
+        df_so["Corte econômico (%)"] = float(corte_so)
+        st.line_chart(
+            df_so,
+            x="Profundidade (m)",
+            y=["Corte econômico (%)", "So (%)"],
+            color=["#1f9d55", "#2563eb"],
+            x_label="Profundidade (m)",
+            y_label="So (%)",
+            height=340,
+        )
 
-        df = df.sort_values(
-            by=["viavel", "nota_final", "trechos_produtores", "so_medio"],
-            ascending=[False, False, False, False],
-        ).reset_index(drop=True)
-        df.insert(0, "ranking", range(1, len(df) + 1))
-        return df
+    with g2:
+        st.markdown("**Perfil de H₂S**")
+        df_h2s = df_perfil[["profundidade_m", "h2s_ppm"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "h2s_ppm": "H₂S (ppm)"}
+        )
+        df_h2s["Limite H₂S (20 ppm)"] = float(LIMITE_H2S_PPM)
+        st.line_chart(
+            df_h2s,
+            x="Profundidade (m)",
+            y=["H₂S (ppm)", "Limite H₂S (20 ppm)"],
+            color=["#2563eb", "#d64545"],
+            x_label="Profundidade (m)",
+            y_label="H₂S (ppm)",
+            height=340,
+        )
+
+    with g3:
+        st.markdown("**Perfil de CO₂**")
+        df_co2 = df_perfil[["profundidade_m", "co2_pct"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "co2_pct": "CO₂ (%)"}
+        )
+        df_co2["Limite CO₂ (3,0%)"] = float(LIMITE_CO2_PCT)
+        st.line_chart(
+            df_co2,
+            x="Profundidade (m)",
+            y=["CO₂ (%)", "Limite CO₂ (3,0%)"],
+            color=["#f59e0b", "#d64545"],
+            x_label="Profundidade (m)",
+            y_label="CO₂ (%)",
+            height=340,
+        )
+
+# ---------------- Aba 3: Metodologia e Dados ----------------
+with aba_metodo:
+    st.subheader("Nota metodológica — uso de dados sintéticos")
+    st.markdown(
+        """
+        Na indústria de petróleo e gás, não é possível obter de forma aberta e precisa um conjunto
+        completo de medições reais reunindo todos os parâmetros exigidos por esta análise integrada,
+        em razão de duas barreiras principais:
+
+        * **Sigilo comercial:** registros detalhados de reservatório e propriedades dos fluidos são
+          estratégicos e protegidos pelas operadoras.
+        * **Logística de custódia:** restrições de posse, tramitação e liberação das medições brutas
+          dificultam o acesso integral por profundidade.
+
+        Por isso, a base padrão (`dados_pocos.csv`) utiliza **dados sintéticos** construídos em faixas
+        compatíveis com cenários de poços marítimos. Ainda assim, a arquitetura está pronta para receber
+        **dados reais via upload de CSV**, recalculando o ranking, os gráficos e os alertas automaticamente.
+        """
+    )
+
+    st.subheader("Como a nota de prioridade é calculada")
+    st.markdown(
+        f"""
+        Cada critério é convertido para uma escala de **0 a 10** e multiplicado pelo peso escolhido na barra lateral:
+
+        * **Proximidade da plataforma:** escala normalizada e invertida entre os poços do arquivo
+          (quanto menor a distância em km, maior a nota).
+        * **Qualidade do petróleo:** média entre as notas normalizadas de **So médio (%)** e **°API médio**
+          considerando apenas as profundidades dentro da zona produtora (`So ≥ {corte_so}%`).
+        * **Segurança química:** avalia os picos de **H₂S** (limite `{LIMITE_H2S_PPM:.0f} ppm`) e
+          **CO₂** (limite `{LIMITE_CO2_PCT:.1f}%`). Quanto mais próximos ou acima do limite, menor a nota.
+        * **Trava de viabilidade:** poços sem nenhuma profundidade acima do corte econômico recebem
+          pontuação final `0,00`.
+        """
+    )
+
+    st.subheader("Padrão de colunas para upload de CSV")
+    st.markdown(
+        """
+        | Coluna | Descrição | Formato |
+        | :--- | :--- | :--- |
+        | `poco` | Nome identificador do poço | Texto (ex.: `Poco D`) |
+        | `distancia_km` | Distância até a plataforma | Número ≥ 0 (km) |
+        | `profundidade_m` | Profundidade medida | Número (m) |
+        | `so_pct` | Saturação de óleo | Número de 0 a 100 (%) |
+        | `grau_api` | Grau API do óleo | Número |
+        | `h2s_ppm` | Concentração de H₂S | Número ≥ 0 (ppm) |
+        | `co2_pct` | Concentração de CO₂ | Número ≥ 0 (%) |
+
+        *Separador: vírgula (`,`). Decimal: ponto (`.`).*
+        """
+    )
