@@ -1,6 +1,5 @@
 from pathlib import Path
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
 from poco import (
@@ -192,83 +191,57 @@ with aba_geral:
             f"profundidades com So ≥ {corte_so}%."
         )
 
-    # Gráficos comparativos
+    # Gráficos comparativos (nativos do Streamlit)
     col_esq, col_dir = st.columns(2)
 
     with col_esq:
-        df_plot = df_comp.copy()
-        df_plot["tamanho_bolha"] = df_plot["trechos_produtores"].clip(lower=1)
-        fig_disp = px.scatter(
-            df_plot,
-            x="distancia_km",
-            y="so_medio",
-            size="tamanho_bolha",
-            color="status_alerta",
-            text="poco",
-            color_discrete_map={
-                "Sem alerta": "#1f9d55",
-                "Com alerta de gás": "#d64545",
-            },
-            hover_data={
-                "tamanho_bolha": False,
-                "distancia_km": ":.1f",
-                "so_medio": ":.1f",
-                "api_medio": ":.1f",
-                "trechos_produtores": True,
-                "h2s_max": ":.1f",
-                "co2_max": ":.1f",
-                "nota_final": ":.2f",
-            },
-            labels={
-                "distancia_km": "Distância da plataforma (km)",
-                "so_medio": "So médio na zona produtora (%)",
-                "status_alerta": "Status químico",
-                "api_medio": "°API médio",
-                "trechos_produtores": "Trechos produtores",
-                "h2s_max": "Pico H₂S (ppm)",
-                "co2_max": "Pico CO₂ (%)",
-                "nota_final": "Nota final",
-            },
-            title="Distância × Qualidade do Óleo (tamanho = trechos produtores)",
-            size_max=42,
+        st.markdown("**Distância × Qualidade do Óleo**")
+        st.caption("Tamanho do ponto = trechos produtores. Legenda identifica cada poço e se há alerta.")
+        df_plot = pd.DataFrame(
+            {
+                "Distância (km)": df_comp["distancia_km"].round(1),
+                "So médio (%)": df_comp["so_medio"].round(1),
+                "Trechos prod.": df_comp["trechos_produtores"].clip(lower=1),
+                "Poço e status": df_comp.apply(
+                    lambda r: f"{r['poco']} ({'Alerta' if r['tem_alerta'] else 'Sem alerta'})",
+                    axis=1,
+                ),
+            }
         )
-        fig_disp.update_traces(textposition="top center")
-        fig_disp.update_layout(height=420)
-        st.plotly_chart(fig_disp)
+        st.scatter_chart(
+            df_plot,
+            x="Distância (km)",
+            y="So médio (%)",
+            size="Trechos prod.",
+            color="Poço e status",
+            x_label="Distância da plataforma (km)",
+            y_label="So médio na zona produtora (%)",
+            height=380,
+        )
 
     with col_dir:
-        df_bar = df_comp[["poco", "contrib_prox", "contrib_qual", "contrib_seg"]].melt(
-            id_vars="poco",
-            var_name="Criterio",
-            value_name="Pontos",
-        )
-        mapa_criterios = {
-            "contrib_prox": "Proximidade",
-            "contrib_qual": "Qualidade (So + °API)",
-            "contrib_seg": "Segurança (Gases)",
-        }
-        df_bar["Criterio"] = df_bar["Criterio"].map(mapa_criterios)
-        fig_bar = px.bar(
+        st.markdown("**Composição da Nota de Prioridade**")
+        st.caption("Quanto cada critério contribuiu para a nota final (0 a 10).")
+        df_bar = df_comp[["poco", "contrib_prox", "contrib_qual", "contrib_seg"]].copy()
+        df_bar.columns = [
+            "Poço",
+            "Proximidade",
+            "Qualidade (So + °API)",
+            "Segurança (Gases)",
+        ]
+        for col in ["Proximidade", "Qualidade (So + °API)", "Segurança (Gases)"]:
+            df_bar[col] = df_bar[col].round(2)
+
+        st.bar_chart(
             df_bar,
-            x="poco",
-            y="Pontos",
-            color="Criterio",
-            barmode="stack",
-            category_orders={"poco": df_comp["poco"].tolist()},
-            color_discrete_map={
-                "Proximidade": "#2563eb",
-                "Qualidade (So + °API)": "#0d9488",
-                "Segurança (Gases)": "#f59e0b",
-            },
-            labels={
-                "poco": "Poço",
-                "Pontos": "Contribuição na nota (0 a 10)",
-                "Criterio": "Critério",
-            },
-            title="Composição da Nota de Prioridade",
+            x="Poço",
+            y=["Proximidade", "Qualidade (So + °API)", "Segurança (Gases)"],
+            color=["#2563eb", "#0d9488", "#f59e0b"],
+            x_label="Poço",
+            y_label="Contribuição na nota (0 a 10)",
+            stack=True,
+            height=380,
         )
-        fig_bar.update_layout(height=420, yaxis_range=[0, 10.5])
-        st.plotly_chart(fig_bar)
 
     # Insight dinâmico para apoiar apresentação e Form 5
     st.subheader("Insight da visualização")
@@ -387,74 +360,52 @@ with aba_detalhe:
     g1, g2, g3 = st.columns(3)
 
     with g1:
-        fig_so = px.line(
-            df_perfil,
-            x="so_pct",
-            y="profundidade_m",
-            markers=True,
-            labels={"so_pct": "So (%)", "profundidade_m": "Profundidade (m)"},
-            title="Saturação de óleo (So)",
+        st.markdown("**Saturação de óleo (So)**")
+        df_so = df_perfil[["profundidade_m", "so_pct"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "so_pct": "So (%)"}
+        ).copy()
+        df_so["Corte econômico (%)"] = float(corte_so)
+        st.line_chart(
+            df_so,
+            x="Profundidade (m)",
+            y=["Corte econômico (%)", "So (%)"],
+            color=["#1f9d55", "#2563eb"],
+            x_label="Profundidade (m)",
+            y_label="So (%)",
+            height=340,
         )
-        fig_so.add_vline(
-            x=corte_so,
-            line_dash="dash",
-            line_color="#1f9d55",
-            annotation_text=f"Corte {corte_so}%",
-        )
-        min_so = min(df_perfil["so_pct"].min(), corte_so) - 5
-        max_so = max(df_perfil["so_pct"].max(), corte_so) + 5
-        fig_so.update_layout(
-            height=380,
-            xaxis_range=[max(0, min_so), min(100, max_so)],
-            yaxis=dict(autorange="reversed"),
-        )
-        st.plotly_chart(fig_so)
 
     with g2:
-        fig_h2s = px.line(
-            df_perfil,
-            x="h2s_ppm",
-            y="profundidade_m",
-            markers=True,
-            labels={"h2s_ppm": "H₂S (ppm)", "profundidade_m": "Profundidade (m)"},
-            title="Perfil de H₂S",
+        st.markdown("**Perfil de H₂S**")
+        df_h2s = df_perfil[["profundidade_m", "h2s_ppm"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "h2s_ppm": "H₂S (ppm)"}
+        ).copy()
+        df_h2s["Limite H₂S (20 ppm)"] = float(LIMITE_H2S_PPM)
+        st.line_chart(
+            df_h2s,
+            x="Profundidade (m)",
+            y=["H₂S (ppm)", "Limite H₂S (20 ppm)"],
+            color=["#2563eb", "#d64545"],
+            x_label="Profundidade (m)",
+            y_label="H₂S (ppm)",
+            height=340,
         )
-        fig_h2s.add_vline(
-            x=LIMITE_H2S_PPM,
-            line_dash="dash",
-            line_color="#d64545",
-            annotation_text="Limite 20 ppm",
-        )
-        max_h2s = max(df_perfil["h2s_ppm"].max(), LIMITE_H2S_PPM) * 1.15
-        fig_h2s.update_layout(
-            height=380,
-            xaxis_range=[0, max_h2s],
-            yaxis=dict(autorange="reversed"),
-        )
-        st.plotly_chart(fig_h2s)
 
     with g3:
-        fig_co2 = px.line(
-            df_perfil,
-            x="co2_pct",
-            y="profundidade_m",
-            markers=True,
-            labels={"co2_pct": "CO₂ (%)", "profundidade_m": "Profundidade (m)"},
-            title="Perfil de CO₂",
+        st.markdown("**Perfil de CO₂**")
+        df_co2 = df_perfil[["profundidade_m", "co2_pct"]].rename(
+            columns={"profundidade_m": "Profundidade (m)", "co2_pct": "CO₂ (%)"}
+        ).copy()
+        df_co2["Limite CO₂ (3,0%)"] = float(LIMITE_CO2_PCT)
+        st.line_chart(
+            df_co2,
+            x="Profundidade (m)",
+            y=["CO₂ (%)", "Limite CO₂ (3,0%)"],
+            color=["#f59e0b", "#d64545"],
+            x_label="Profundidade (m)",
+            y_label="CO₂ (%)",
+            height=340,
         )
-        fig_co2.add_vline(
-            x=LIMITE_CO2_PCT,
-            line_dash="dash",
-            line_color="#d64545",
-            annotation_text="Limite 3,0%",
-        )
-        max_co2 = max(df_perfil["co2_pct"].max(), LIMITE_CO2_PCT) * 1.15
-        fig_co2.update_layout(
-            height=380,
-            xaxis_range=[0, max_co2],
-            yaxis=dict(autorange="reversed"),
-        )
-        st.plotly_chart(fig_co2)
 
 # ---------------- Aba 3: Metodologia e Dados ----------------
 with aba_metodo:
